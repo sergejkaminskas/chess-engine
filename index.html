@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Stockfish Engine</title>
+<style>
+  body { margin: 0; background: #1a1a1a; color: #ccc; font: 12px monospace; padding: 8px; }
+  #log { white-space: pre-wrap; max-height: 200px; overflow-y: auto; opacity: 0.5; }
+</style>
+</head>
+<body>
+<div id="status">Initializing Stockfish 18 Lite…</div>
+<pre id="log"></pre>
+
+<script>
+/**
+ * Stockfish Engine Page — MIT License (this file only)
+ * 
+ * Loads Stockfish (GPLv3) in a Web Worker and exposes a simple postMessage API.
+ * Designed to be embedded in an iframe. The parent communicates via postMessage.
+ *
+ * Dependencies (in same directory, GPLv3):
+ *   - stockfish-18-lite-single.js
+ *   - stockfish-18-lite-single.wasm (auto-loaded by the JS)
+ *
+ * API (receive via postMessage from parent):
+ *   { type: "init" }                          — initialize UCI (auto-called on load)
+ *   { type: "search", fen: "...", movetime: 3000, id: 1 }
+ *   { type: "stop", id: 1 }
+ *
+ * API (send via postMessage to parent):
+ *   { type: "ready" }
+ *   { type: "bestmove", move: "e2e4", id: 1 }
+ *   { type: "error", message: "..." }
+ */
+(function() {
+  'use strict';
+
+  var sf = null;           // Stockfish Web Worker
+  var ready = false;       // UCI initialized
+  var initStarted = false;
+  var currentId = null;
+  var lastBestmove = '';
+
+  function log(msg) {
+    // Silent — only write to DOM, not console (to avoid leaking to parent page)
+    var el = document.getElementById('log');
+    if (el) el.textContent += msg + '\n';
+  }
+
+  function setStatus(msg) {
+    var el = document.getElementById('status');
+    if (el) el.textContent = msg;
+  }
+
+  // ── Initialize Stockfish Worker ──────────────────────────
+
+  function initEngine() {
+    if (initStarted) return;
+    initStarted = true;
+
+    try {
+      sf = new Worker('stockfish-18-lite-single.js');
+      sf.onmessage = handleSFMessage;
+      sf.onerror = function(e) {
+        log('Stockfish worker error: ' + e.message);
+        sendToParent({ type: 'error', message: e.message });
+      };
+      log('Created Stockfish worker (WASM lite-single)');
+      sf.postMessage('uci');
+    } catch(e) {
+      log('Worker creation failed: ' + e.message);
+      setStatus('ERROR: Could not create Stockfish worker');
+      sendToParent({ type: 'error', message: 'Worker creation failed' });
+    }
+  }
+
+  // ── UCI Protocol Handler ─────────────────────────────────
+
+  function handleSFMessage(e) {
+    var line = (e.data || '').trim();
+    if (!line) return;
+
+    if (line === 'uciok') {
+      // Configure Stockfish for our use case
+      sf.postMessage('setoption name Threads value 1');
+      sf.postMessage('setoption name Hash value 16');
+      sf.postMessage('setoption name Ponder value true');
+      sf.postMessage('isready');
+      return;
+    }
+
+    if (line === 'readyok') {
+      ready = true;
+      setStatus('Stockfish 18 Lite — ready');
+      log('Engine ready');
+      sendToParent({ type: 'ready' });
+      return;
+    }
+
+    // Parse bestmove
+    if (line.startsWith('bestmove ')) {
+      var parts = line.split(' ');
+      var move = parts[1];
+      if (move && move !== '(none)') {
+        lastBestmove = move;
+        sendToParent({ type: 'bestmove', move: move, id: currentId });
+      } else {
+        sendToParent({ type: 'bestmove', move: null, id: currentId });
+      }
+      currentId = null;
+      return;
+    }
+
+    // Log info lines for debugging
+    if (line.startsWith('info depth')) {
+      // Suppress verbose Stockfish output
+      return;
+    }
+  }
+
+  // ── PostMessage API (from parent) ────────────────────────
+
+  function sendToParent(msg) {
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(msg, '*');
+      }
+    } catch(e) {}
+  }
+
+  window.addEventListener('message', function(e) {
+    var msg = e.data;
+    if (!msg || !msg.type) return;
+
+    switch (msg.type) {
+      case 'init':
+        initEngine();
+        break;
+
+      case 'search':
+        if (!ready) {
+          sendToParent({ type: 'error', message: 'Engine not ready', id: msg.id });
+          return;
+        }
+        currentId = msg.id || null;
+        var fen = msg.fen || 'startpos';
+        var depth = msg.depth || 12;
+        var movetime = msg.movetime || 3000;
+
+        // Set position
+        sf.postMessage('position fen ' + fen);
+        // Start search
+        if (movetime > 0) {
+          sf.postMessage('go movetime ' + movetime + ' depth ' + depth);
+        } else {
+          sf.postMessage('go depth ' + depth);
+        }
+        setStatus('Searching… depth ' + depth + ', ' + movetime + 'ms');
+        break;
+
+      case 'stop':
+        sf.postMessage('stop');
+        break;
+
+      case 'quit':
+        if (sf) {
+          sf.postMessage('quit');
+          sf.terminate();
+          sf = null;
+          ready = false;
+        }
+        break;
+    }
+  });
+
+  // ── Auto-init ────────────────────────────────────────────
+
+  // Initialize as soon as possible
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initEngine);
+  } else {
+    initEngine();
+  }
+})();
+</script>
+</body>
+</html>
